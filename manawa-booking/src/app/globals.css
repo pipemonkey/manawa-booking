@@ -1,0 +1,85 @@
+@import "tailwindcss";
+
+:root {
+  --manawa-green: #132e25;
+  --manawa-green-soft: #1d4336;
+  --manawa-cream: #f5f3ee;
+  --manawa-surface: #ffffff;
+  --manawa-surface-alt: #faf8f4;
+  --manawa-olive: #6b7a3b;
+  --manawa-olive-hover: #58652f;
+  --manawa-gold: #c2a66e;
+  --manawa-gold-soft: #eadfc7;
+  --manawa-ink: #16221d;
+  --manawa-muted: #5a6862;
+  --manawa-border: #e1dacb;
+}
+
+@theme inline {
+  --color-background: var(--manawa-cream);
+  --color-foreground: var(--manawa-ink);
+  --font-sans: var(--font-anuphan), ui-sans-serif, system-ui, sans-serif;
+  --font-serif: var(--font-cormorant), Georgia, serif;
+}
+
+body {
+  background-color: var(--manawa-cream);
+  background-image:
+    radial-gradient(
+      900px 420px at 12% -6%,
+      rgba(194, 166, 110, 0.14),
+      transparent 65%
+    ),
+    radial-gradient(
+      760px 380px at 92% 4%,
+      rgba(107, 122, 59, 0.1),
+      transparent 60%
+    );
+  background-attachment: fixed;
+  color: var(--manawa-ink);
+  font-family: var(--font-sans);
+}
+
+.font-display {
+  font-family: var(--font-serif);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.manawa-card {
+  background-color: var(--manawa-surface);
+  border: 1px solid var(--manawa-border);
+  box-shadow: 0 10px 28px -14px rgba(19, 46, 37, 0.11);
+}
+
+@keyframes fadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes modalIn {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.animate-fade-up {
+  animation: fadeUp 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-modal-in {
+  animation: modalIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
