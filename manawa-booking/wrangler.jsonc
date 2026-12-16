@@ -9,7 +9,7 @@
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "manawa-booking",
-	"main": ".open-next/worker.js",
+	"main": "worker.ts",
 	"compatibility_date": "2026-12-08",
 	"compatibility_flags": [
 		"global_fetch_strictly_public"
@@ -33,6 +33,12 @@
 	],
 	"observability": {
 		"enabled": true
+	},
+	"triggers": {
+		// Daily heartbeat at 03:00 UTC (10:00 Asia/Bangkok) to prevent Supabase 7-day inactivity pause
+		"crons": [
+			"0 3 * * *"
+		]
 	},
 	"upload_source_maps": true
 	/**
