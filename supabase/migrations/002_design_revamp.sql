@@ -1,4 +1,4 @@
--- Migration 002: Design Revamp (Slides 4–10)
+-- Migration 002: Design Revamp
 -- Run this in Supabase SQL Editor on an existing database
 
 -- 1. Create sequence & generator for Booking No. (MNW-0001, MNW-0002, ...)

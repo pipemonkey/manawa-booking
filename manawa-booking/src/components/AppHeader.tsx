@@ -11,6 +11,7 @@ export function AppHeader() {
   const navItems = [
     { href: "/calculator", label: "คำนวณราคา & เช็ควันว่าง" },
     { href: "/admin", label: "ปฏิทิน & รายการจอง" },
+    { href: "/templates", label: "Template ข้อความ" },
   ];
 
   return (

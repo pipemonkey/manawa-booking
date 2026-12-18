@@ -66,17 +66,23 @@ export default function HomePage() {
               คำนวณราคา &amp; เช็ควันว่าง
               <span aria-hidden="true">→</span>
             </Link>
-            <Link
+              <Link
               href="/admin"
               className="inline-flex items-center gap-2 rounded-xl border border-[#C2A66E]/40 bg-white/5 px-5 py-3 text-sm font-semibold text-[#F5F3EE] transition-all duration-200 hover:-translate-y-0.5 hover:bg-white/10 active:scale-[0.98]"
             >
               เปิดปฏิทิน &amp; รายการจอง
             </Link>
+            <Link
+              href="/templates"
+              className="inline-flex items-center gap-2 rounded-xl border border-[#C2A66E]/40 bg-white/5 px-5 py-3 text-sm font-semibold text-[#F5F3EE] transition-all duration-200 hover:-translate-y-0.5 hover:bg-white/10 active:scale-[0.98]"
+            >
+              Template ข้อความ
+            </Link>
           </div>
         </div>
       </section>
 
-      <section className="grid gap-4 sm:grid-cols-2">
+      <section className="grid gap-4 sm:grid-cols-3">
         <Link
           href="/calculator"
           className="manawa-card group rounded-2xl p-6 transition-all duration-200 hover:-translate-y-0.5 hover:border-[#6B7A3B]"
@@ -124,6 +130,30 @@ export default function HomePage() {
           </p>
           <div className="mt-4 text-xs font-semibold text-[#6B7A3B]">
             เปิดปฏิทินแอดมิน →
+          </div>
+        </Link>
+
+        <Link
+          href="/templates"
+          className="manawa-card group rounded-2xl p-6 transition-all duration-200 hover:-translate-y-0.5 hover:border-[#6B7A3B]"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[#132E25]/8 text-lg">
+              💬
+            </span>
+            <span className="rounded-full border border-[#e1dacb] bg-[#FAF8F4] px-2.5 py-0.5 text-[11px] font-semibold text-[#6B7A3B]">
+              /templates
+            </span>
+          </div>
+          <h2 className="mt-4 text-lg font-bold text-[#132E25] transition-colors group-hover:text-[#6B7A3B]">
+            Message Templates
+          </h2>
+          <p className="mt-1.5 text-sm leading-relaxed text-[#5a6862]">
+            เลือกการจองของลูกค้าแล้วเลือก Journey (Step 1–7) เพื่อสร้างข้อความ
+            LINE OA อัตโนมัติ พร้อมแก้ไขและก๊อปส่งได้ทันที
+          </p>
+          <div className="mt-4 text-xs font-semibold text-[#6B7A3B]">
+            เปิด Template ข้อความ →
           </div>
         </Link>
       </section>

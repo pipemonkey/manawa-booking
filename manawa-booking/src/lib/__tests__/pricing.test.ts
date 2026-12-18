@@ -7,8 +7,11 @@ import {
 } from "../availability";
 import { buildBookingsCsv } from "../csv-export";
 import {
+  JOURNEY_STEPS,
   buildBookingConfirmedText,
   buildBookingPaymentRequestText,
+  buildGreetingInquiryText,
+  buildPreArrivalReminderText,
 } from "../line-messages";
 import {
   buildMasterText,
@@ -195,6 +198,70 @@ describe("calculateBookingPrice", () => {
     assert.ok(csv.startsWith("\uFEFF"));
     assert.match(csv, /MNW-0001/);
     assert.match(csv, /แก้วไวน์แตก 100\.-/);
+  });
+
+  it("builds Slide 3 greeting, Slide 12 pre-arrival reminder, and all 7 Journey steps", () => {
+    const sampleBooking: Booking = {
+      id: "uuid-2",
+      booking_no: "MNW-0002",
+      guest_name: "คุณเอิร์ธ",
+      guest_phone: "0899999999",
+      primary_channel: "LINE OA",
+      referral_source: null,
+      check_in: "2026-12-24",
+      check_out: "2026-12-26",
+      adults_count: 10,
+      kids_6_17_count: 2,
+      kids_under_6_count: 1,
+      subtotal_price: 31800,
+      manual_discount: 0,
+      total_price: 31800,
+      deposit_amount: 15900,
+      is_deposit_paid: true,
+      deposit_slip_note: null,
+      is_balance_paid: false,
+      balance_slip_note: null,
+      is_damage_deposit_paid: false,
+      is_damage_deposit_refunded: false,
+      damage_refund_note: null,
+      status: "deposit_paid",
+      special_requests: [],
+      remarks: null,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z",
+    };
+
+    const greeting = buildGreetingInquiryText();
+    assert.match(greeting, /Manawa Lakeside/);
+    assert.match(greeting, /สอบถามราคา\/เช็กวันว่าง/);
+
+    const preArrivalNoGuide = buildPreArrivalReminderText(sampleBooking, {
+      bankAccountInfo: "SCB 123-4-56789-0",
+      includeGuide: false,
+    });
+    assert.match(preArrivalNoGuide, /สวัสดีค่ะคุณ คุณเอิร์ธ/);
+    assert.match(preArrivalNoGuide, /ยอดเงิน 20,900 บาท/);
+    assert.match(preArrivalNoGuide, /SCB 123-4-56789-0/);
+    assert.doesNotMatch(preArrivalNoGuide, /Your Manawa Guide/);
+
+    const preArrivalWithGuide = buildPreArrivalReminderText(sampleBooking, {
+      bankAccountInfo: "SCB 123-4-56789-0",
+      includeGuide: true,
+      guideUrl: "https://example.com/guide",
+    });
+    assert.match(preArrivalWithGuide, /Your Manawa Guide/);
+    assert.match(preArrivalWithGuide, /https:\/\/example\.com\/guide/);
+
+    assert.equal(JOURNEY_STEPS.length, 7);
+    for (const step of JOURNEY_STEPS) {
+      const msg = step.buildMessage(sampleBooking, {
+        bankAccountInfo: "SCB 123",
+        includeGuide: true,
+      });
+      assert.ok(msg.length > 20);
+      const fallbackMsg = step.buildMessage(null, {});
+      assert.ok(fallbackMsg.length > 20);
+    }
   });
 
   it("handles 12 vs 13 billable guests boundary and ignores kids <6 in quota", () => {
