@@ -2,10 +2,20 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   findOverlappingBookings,
+  findOverlappingPendingBookings,
   suggestNearbyAvailableDates,
 } from "../availability";
-import { calculateBookingPrice, buildMasterText } from "../pricing";
-import type { BookingDateSlot, SpecialDate } from "../types";
+import { buildBookingsCsv } from "../csv-export";
+import {
+  buildBookingConfirmedText,
+  buildBookingPaymentRequestText,
+} from "../line-messages";
+import {
+  buildMasterText,
+  calculateBookingPrice,
+  computePaymentSplit,
+} from "../pricing";
+import type { Booking, BookingDateSlot, SpecialDate } from "../types";
 
 describe("calculateBookingPrice", () => {
   it("calculates single weekday night (Sun-Thu) for up to 12 guests", () => {
@@ -23,10 +33,14 @@ describe("calculateBookingPrice", () => {
     assert.equal(res.extraGuests, 0);
     assert.equal(res.baseSubtotal, 13900);
     assert.equal(res.discountAmount, 0);
+    assert.equal(res.manualDiscount, 0);
     assert.equal(res.totalPrice, 13900);
+    assert.equal(res.deposit50Amount, 6950);
+    assert.equal(res.remaining50Amount, 6950);
+    assert.equal(res.remainingWithDamageDeposit, 11950);
   });
 
-  it("calculates Fri-Sat weekend with 2+ nights discount and extra guests", () => {
+  it("calculates Fri-Sat weekend with 2+ nights discount, extra guests, and manual special discount", () => {
     // 2026-12-18 (Fri) + 2026-12-19 (Sat), check-out 2026-12-20 (Sun)
     const res = calculateBookingPrice({
       checkIn: "2026-12-18",
@@ -34,6 +48,7 @@ describe("calculateBookingPrice", () => {
       adultsCount: 12,
       kids6To17Count: 2, // 14 billable => 2 extra
       kidsUnder6Count: 1,
+      manualDiscount: 1400,
     });
 
     assert.equal(res.nights, 2);
@@ -41,7 +56,32 @@ describe("calculateBookingPrice", () => {
     assert.equal(res.extraGuests, 2);
     assert.equal(res.extraGuestTotal, 2 * 900 * 2); // 3,600
     assert.equal(res.discountAmount, 2000);
-    assert.equal(res.totalPrice, 33800 + 3600 - 2000); // 35,400
+    assert.equal(res.subtotalBeforeManualDiscount, 35400);
+    assert.equal(res.manualDiscount, 1400);
+    assert.equal(res.totalPrice, 34000);
+    assert.equal(res.deposit50Amount, 17000);
+    assert.equal(res.remainingWithDamageDeposit, 22000);
+  });
+
+  it("clamps manual discount so total price never goes below zero", () => {
+    const res = calculateBookingPrice({
+      checkIn: "2026-12-14",
+      checkOut: "2026-12-15",
+      adultsCount: 4,
+      kids6To17Count: 0,
+      kidsUnder6Count: 0,
+      manualDiscount: 50000,
+    });
+
+    assert.equal(res.subtotalBeforeManualDiscount, 13900);
+    assert.equal(res.manualDiscount, 13900);
+    assert.equal(res.totalPrice, 0);
+  });
+
+  it("handles odd total price cleanly in computePaymentSplit", () => {
+    const split = computePaymentSplit(13901);
+    assert.equal(split.deposit50Amount + split.remaining50Amount, 13901);
+    assert.equal(split.remainingWithDamageDeposit, split.remaining50Amount + 5000);
   });
 
   it("disables 2+ night discount when stay includes a special_dates holiday/long_weekend", () => {
@@ -85,26 +125,79 @@ describe("calculateBookingPrice", () => {
     assert.equal(res.totalPrice, 39800);
   });
 
-  it("builds Thai Master Text with bank info when provided", () => {
+  it("builds revamped Slide 5 Master Text with manual discount and without bank info", () => {
     const calc = calculateBookingPrice({
       checkIn: "2026-12-18",
       checkOut: "2026-12-20",
-      adultsCount: 10,
-      kids6To17Count: 0,
-      kidsUnder6Count: 0,
+      adultsCount: 13,
+      kids6To17Count: 1,
+      kidsUnder6Count: 2,
+      manualDiscount: 1000,
     });
-    const text = buildMasterText(calc, {
-      isAvailable: true,
-      bankAccountInfo: "กสิกร 123-4-56789-0",
-    });
+    const text = buildMasterText(calc, { isAvailable: true });
 
-    assert.match(text, /Manawa Lakeside/);
-    assert.match(text, /31,800 บาท/);
-    assert.match(text, /กสิกร 123-4-56789-0/);
+    assert.match(text, /<< อัพเดทวันและราคา >>/);
+    assert.match(text, /บ้านพักว่างพร้อมเข้าพัก/);
+    assert.match(text, /• ผู้ใหญ่ 13 ท่าน/);
+    assert.match(text, /• ส่วนลดพิเศษ: -1,000 บาท/);
+    assert.match(text, /✨ ยอดรวม: 34,400 บาท/);
+    assert.doesNotMatch(text, /ช่องทางโอนมัดจำ/);
+  });
+
+  it("builds Slide 7 payment request and Slide 9 confirmed LINE OA messages", () => {
+    const sampleBooking: Booking = {
+      id: "uuid-1",
+      booking_no: "MNW-0001",
+      guest_name: "คุณมายด์",
+      guest_phone: "0812345678",
+      primary_channel: "LINE OA",
+      referral_source: "IG",
+      check_in: "2026-12-24",
+      check_out: "2026-12-26",
+      adults_count: 13,
+      kids_6_17_count: 1,
+      kids_under_6_count: 1,
+      subtotal_price: 33400,
+      manual_discount: 1000,
+      total_price: 32400,
+      deposit_amount: 16200,
+      is_deposit_paid: true,
+      deposit_slip_note: "SCB 16,200",
+      is_balance_paid: false,
+      balance_slip_note: null,
+      is_damage_deposit_paid: false,
+      is_damage_deposit_refunded: false,
+      damage_refund_note: null,
+      status: "deposit_paid",
+      special_requests: ["หมูกระทะ"],
+      remarks: "แก้วไวน์แตก 100.-",
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z",
+    };
+
+    const slide7 = buildBookingPaymentRequestText(
+      sampleBooking,
+      "ธนาคารทดสอบ\\nชื่อบัญชี ทดสอบ\\nเลขบัญชี 000-0-00000-0",
+    );
+    assert.match(slide7, /\[รายละเอียดการจองและการชำระเงิน\]/);
+    assert.match(slide7, /ยอดจ่ายมัดจำเพื่อคอนเฟิร์มการจอง: 16,200 บาท/);
+    assert.match(slide7, /ยอดจ่ายส่วนที่เหลือ\+ประกันความเสียหาย 21,200 บาท/);
+    assert.match(slide7, /ธนาคารทดสอบ\nชื่อบัญชี ทดสอบ/);
+
+    const slide9 = buildBookingConfirmedText(sampleBooking);
+    assert.match(slide9, /\[Booking Confirmed\]/);
+    assert.match(slide9, /ชำระเงินมัดจำเรียบร้อยแล้ว/);
+    assert.match(slide9, /จำนวน 21,200 บาท ก่อนวันเข้าพัก/);
+    assert.match(slide9, /เตรียมให้พิเศษจากที่พัก/);
+    assert.match(slide9, /กิจกรรมให้อาหารแกะ/);
+
+    const csv = buildBookingsCsv([sampleBooking]);
+    assert.ok(csv.startsWith("\uFEFF"));
+    assert.match(csv, /MNW-0001/);
+    assert.match(csv, /แก้วไวน์แตก 100\.-/);
   });
 
   it("handles 12 vs 13 billable guests boundary and ignores kids <6 in quota", () => {
-    // 2026-12-14 (Mon) -> 1 night weekday (13,900)
     const atQuota = calculateBookingPrice({
       checkIn: "2026-12-14",
       checkOut: "2026-12-15",
@@ -128,7 +221,6 @@ describe("calculateBookingPrice", () => {
   });
 
   it("handles New Year boundary (checkout on Dec 30 keeps discount; staying night of Dec 30 blocks discount)", () => {
-    // Nights stayed: Dec 28 (Mon), Dec 29 (Tue) -> neither is Dec 30 New Year
     const beforeNewYear = calculateBookingPrice({
       checkIn: "2026-12-28",
       checkOut: "2026-12-30",
@@ -140,7 +232,6 @@ describe("calculateBookingPrice", () => {
     assert.equal(beforeNewYear.discountAmount, 2000);
     assert.equal(beforeNewYear.totalPrice, 13900 * 2 - 2000);
 
-    // Nights stayed: Dec 29 (Tue), Dec 30 (Wed New Year) -> blocks discount
     const touchesNewYear = calculateBookingPrice({
       checkIn: "2026-12-29",
       checkOut: "2026-12-31",
@@ -170,22 +261,40 @@ describe("availability & nearby dates", () => {
       check_out: "2026-12-22",
       status: "cancelled",
     },
+    {
+      id: "b3",
+      guest_name: "No-show Guest",
+      check_in: "2026-12-22",
+      check_out: "2026-12-24",
+      status: "no_show",
+    },
+    {
+      id: "b4",
+      guest_name: "Pending Deposit Guest",
+      check_in: "2026-12-24",
+      check_out: "2026-12-26",
+      status: "pending_deposit",
+    },
   ];
 
-  it("allows same-day checkout/checkin turnover and ignores cancelled bookings", () => {
-    // Contiguous before: [16, 18) vs [18, 20)
+  it("allows same-day checkout/checkin turnover and ONLY blocks once deposit is paid (pending_deposit, cancelled, no_show do NOT block)", () => {
     assert.equal(
       findOverlappingBookings("2026-12-16", "2026-12-18", bookings).length,
       0,
     );
 
-    // Contiguous after: [20, 22) vs [18, 20), also touches cancelled b2
+    // cancelled (20-22), no_show (22-24), and pending_deposit (24-26) must NOT block
     assert.equal(
-      findOverlappingBookings("2026-12-20", "2026-12-22", bookings).length,
+      findOverlappingBookings("2026-12-20", "2026-12-26", bookings).length,
       0,
     );
 
-    // Partial start overlap [17, 19), partial end overlap [19, 21), exact [18, 20)
+    // pending_deposit is surfaced separately as a non-blocking inquiry
+    assert.equal(
+      findOverlappingPendingBookings("2026-12-24", "2026-12-26", bookings).length,
+      1,
+    );
+
     assert.equal(
       findOverlappingBookings("2026-12-17", "2026-12-19", bookings).length,
       1,
@@ -199,7 +308,6 @@ describe("availability & nearby dates", () => {
       1,
     );
 
-    // Editing the booking itself excludes its own ID from conflicts
     assert.equal(
       findOverlappingBookings("2026-12-18", "2026-12-20", bookings, "b1").length,
       0,

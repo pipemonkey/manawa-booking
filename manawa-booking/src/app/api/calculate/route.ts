@@ -3,9 +3,14 @@ import { handleApiError } from "@/lib/api-utils";
 import { verifyAdminRequest } from "@/lib/auth";
 import {
   findOverlappingBookings,
+  findOverlappingPendingBookings,
   suggestNearbyAvailableDates,
 } from "@/lib/availability";
-import { validateDateRange, validateStrictInt } from "@/lib/booking-validation";
+import {
+  validateDateRange,
+  validateMoneyAmount,
+  validateStrictInt,
+} from "@/lib/booking-validation";
 import { addDays, getTodayBangkokIso } from "@/lib/dates";
 import { buildMasterText, calculateBookingPrice } from "@/lib/pricing";
 import { getSupabaseAdmin } from "@/lib/supabase-server";
@@ -17,6 +22,7 @@ interface CalculateBody {
   adultsCount?: number;
   kids6To17Count?: number;
   kidsUnder6Count?: number;
+  manualDiscount?: number;
   excludeBookingId?: string;
 }
 
@@ -47,15 +53,25 @@ export async function POST(request: Request) {
       "จำนวนเด็กเล็ก (<6 ปี)",
       0,
     );
+    const manualDiscountRes = validateMoneyAmount(
+      body.manualDiscount ?? 0,
+      "ส่วนลดพิเศษ",
+    );
 
-    if (!adultsRes.ok || !kids6Res.ok || !kidsUnder6Res.ok) {
+    if (
+      !adultsRes.ok ||
+      !kids6Res.ok ||
+      !kidsUnder6Res.ok ||
+      !manualDiscountRes.ok
+    ) {
       return NextResponse.json(
         {
           error:
             (!adultsRes.ok && adultsRes.error) ||
             (!kids6Res.ok && kids6Res.error) ||
             (!kidsUnder6Res.ok && kidsUnder6Res.error) ||
-            "จำนวนผู้เข้าพักไม่ถูกต้อง",
+            (!manualDiscountRes.ok && manualDiscountRes.error) ||
+            "ข้อมูลไม่ถูกต้อง",
         },
         { status: 400 },
       );
@@ -64,6 +80,7 @@ export async function POST(request: Request) {
     const adultsCount = adultsRes.data;
     const kids6To17Count = kids6Res.data;
     const kidsUnder6Count = kidsUnder6Res.data;
+    const manualDiscount = manualDiscountRes.data;
 
     const windowStart = addDays(checkIn, -21);
     const windowEnd = addDays(checkOut, 21);
@@ -77,8 +94,8 @@ export async function POST(request: Request) {
         .lte("date", windowEnd),
       supabase
         .from("bookings")
-        .select("id, guest_name, check_in, check_out, status")
-        .neq("status", "cancelled")
+        .select("id, booking_no, guest_name, check_in, check_out, status")
+        .not("status", "in", "(cancelled,no_show)")
         .lt("check_in", windowEnd)
         .gt("check_out", windowStart),
     ]);
@@ -105,11 +122,18 @@ export async function POST(request: Request) {
       adultsCount: Math.floor(adultsCount),
       kids6To17Count: Math.floor(kids6To17Count),
       kidsUnder6Count: Math.floor(kidsUnder6Count),
+      manualDiscount,
     };
 
     const calculation = calculateBookingPrice(priceInput, specialDates);
     const isPastCheckIn = checkIn < getTodayBangkokIso();
     const conflicts = findOverlappingBookings(
+      checkIn,
+      checkOut,
+      bookings,
+      body.excludeBookingId,
+    );
+    const pendingBookings = findOverlappingPendingBookings(
       checkIn,
       checkOut,
       bookings,
@@ -121,15 +145,13 @@ export async function POST(request: Request) {
       ? []
       : suggestNearbyAvailableDates(priceInput, bookings, specialDates, 4, 21);
 
-    const masterText = buildMasterText(calculation, {
-      isAvailable,
-      bankAccountInfo: process.env.BANK_ACCOUNT_INFO,
-    });
+    const masterText = buildMasterText(calculation, { isAvailable });
 
     return NextResponse.json({
       isAvailable,
       isPastCheckIn,
       conflicts,
+      pendingBookings,
       nearbySuggestions,
       calculation,
       masterText,

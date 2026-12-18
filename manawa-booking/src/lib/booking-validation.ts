@@ -1,5 +1,10 @@
 import { diffNights, getTodayBangkokIso, isValidIsoDate } from "./dates";
-import type { BookingStatus } from "./types";
+import { PRIMARY_CHANNELS, REFERRAL_SOURCES } from "./status-meta";
+import type {
+  BookingStatus,
+  PrimaryChannel,
+  ReferralSource,
+} from "./types";
 
 export const MAX_NUMERIC_10_2 = 99_999_999.99;
 
@@ -7,13 +12,30 @@ export const VALID_BOOKING_STATUSES: readonly BookingStatus[] = [
   "pending_deposit",
   "deposit_paid",
   "fully_paid",
+  "pay_at_checkin",
+  "completed",
   "cancelled",
+  "no_show",
 ];
 
 export function isValidBookingStatus(value: unknown): value is BookingStatus {
   return (
     typeof value === "string" &&
     (VALID_BOOKING_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+export function isValidPrimaryChannel(value: unknown): value is PrimaryChannel {
+  return (
+    typeof value === "string" &&
+    (PRIMARY_CHANNELS as readonly string[]).includes(value)
+  );
+}
+
+export function isValidReferralSource(value: unknown): value is ReferralSource {
+  return (
+    typeof value === "string" &&
+    (REFERRAL_SOURCES as readonly string[]).includes(value)
   );
 }
 
@@ -52,6 +74,32 @@ export function validateMoneyAmount(
     };
   }
   return { ok: true, data: Math.round(value * 100) / 100 };
+}
+
+function validateBooleanField(
+  value: unknown,
+  fieldLabel: string,
+): ValidationResult<boolean> {
+  if (typeof value !== "boolean") {
+    return {
+      ok: false,
+      error: `${fieldLabel}ต้องเป็นค่า true หรือ false`,
+    };
+  }
+  return { ok: true, data: value };
+}
+
+function validateOptionalText(
+  value: unknown,
+  fieldLabel: string,
+): ValidationResult<string | null> {
+  if (value === undefined || value === null) {
+    return { ok: true, data: null };
+  }
+  if (typeof value !== "string") {
+    return { ok: false, error: `${fieldLabel}ไม่ถูกต้อง` };
+  }
+  return { ok: true, data: value.trim() || null };
 }
 
 export function validateDateRange(
@@ -93,13 +141,24 @@ export function validateDateRange(
 export interface CreateBookingValidated {
   guest_name: string;
   guest_phone: string | null;
+  primary_channel: PrimaryChannel;
+  referral_source: ReferralSource | null;
   check_in: string;
   check_out: string;
   adults_count: number;
   kids_6_17_count: number;
   kids_under_6_count: number;
+  subtotal_price: number | null;
+  manual_discount: number;
   total_price: number | null; // null => auto-calculate on server
   deposit_amount: number;
+  is_deposit_paid: boolean;
+  deposit_slip_note: string | null;
+  is_balance_paid: boolean;
+  balance_slip_note: string | null;
+  is_damage_deposit_paid: boolean;
+  is_damage_deposit_refunded: boolean;
+  damage_refund_note: string | null;
   status: BookingStatus;
   special_requests: string[];
   remarks: string | null;
@@ -117,7 +176,24 @@ export function validateCreateBookingPayload(
   const guestName =
     typeof body.guest_name === "string" ? body.guest_name.trim() : "";
   if (!guestName) {
-    return { ok: false, error: "กรุณาระบุชื่อผู้เข้าพัก" };
+    return { ok: false, error: "กรุณาระบุชื่อผู้จอง" };
+  }
+
+  const primaryChannelRaw = body.primary_channel ?? "LINE OA";
+  if (!isValidPrimaryChannel(primaryChannelRaw)) {
+    return { ok: false, error: "ช่องทางหลักที่คุยกับลูกค้าไม่ถูกต้อง" };
+  }
+
+  let referralSource: ReferralSource | null = null;
+  if (
+    body.referral_source !== undefined &&
+    body.referral_source !== null &&
+    body.referral_source !== ""
+  ) {
+    if (!isValidReferralSource(body.referral_source)) {
+      return { ok: false, error: "ช่องทางที่ลูกค้ารู้จักเราไม่ถูกต้อง" };
+    }
+    referralSource = body.referral_source;
   }
 
   const dateRes = validateDateRange(body.check_in, body.check_out, {
@@ -152,6 +228,22 @@ export function validateCreateBookingPayload(
     return { ok: false, error: "สถานะการจองไม่ถูกต้อง" };
   }
 
+  const manualDiscountRes = validateMoneyAmount(
+    body.manual_discount ?? 0,
+    "ส่วนลดพิเศษ",
+  );
+  if (!manualDiscountRes.ok) return manualDiscountRes;
+
+  let subtotalPrice: number | null = null;
+  if (body.subtotal_price !== undefined && body.subtotal_price !== null) {
+    const subtotalRes = validateMoneyAmount(
+      body.subtotal_price,
+      "ยอดรวมก่อนลดพิเศษ",
+    );
+    if (!subtotalRes.ok) return subtotalRes;
+    subtotalPrice = subtotalRes.data;
+  }
+
   const depositRes = validateMoneyAmount(
     body.deposit_amount ?? 0,
     "ยอดมัดจำ",
@@ -165,6 +257,55 @@ export function validateCreateBookingPayload(
     totalPrice = totalRes.data;
   }
 
+  const defaultDepositPaid =
+    statusRaw === "deposit_paid" ||
+    statusRaw === "pay_at_checkin" ||
+    statusRaw === "fully_paid" ||
+    statusRaw === "completed";
+  const isDepositPaidRes = validateBooleanField(
+    body.is_deposit_paid ?? defaultDepositPaid,
+    "สถานะเงินมัดจำ",
+  );
+  if (!isDepositPaidRes.ok) return isDepositPaidRes;
+
+  const defaultBalancePaid =
+    statusRaw === "fully_paid" || statusRaw === "completed";
+  const isBalancePaidRes = validateBooleanField(
+    body.is_balance_paid ?? defaultBalancePaid,
+    "สถานะเงินส่วนที่เหลือ",
+  );
+  if (!isBalancePaidRes.ok) return isBalancePaidRes;
+
+  const isDamagePaidRes = validateBooleanField(
+    body.is_damage_deposit_paid ?? false,
+    "สถานะค่าประกันความเสียหาย",
+  );
+  if (!isDamagePaidRes.ok) return isDamagePaidRes;
+
+  const isDamageRefundedRes = validateBooleanField(
+    body.is_damage_deposit_refunded ?? false,
+    "สถานะการคืนเงินประกัน",
+  );
+  if (!isDamageRefundedRes.ok) return isDamageRefundedRes;
+
+  const depositSlipRes = validateOptionalText(
+    body.deposit_slip_note,
+    "โน้ตสลิปมัดจำ",
+  );
+  if (!depositSlipRes.ok) return depositSlipRes;
+
+  const balanceSlipRes = validateOptionalText(
+    body.balance_slip_note,
+    "โน้ตสลิปยอดที่เหลือ",
+  );
+  if (!balanceSlipRes.ok) return balanceSlipRes;
+
+  const damageRefundRes = validateOptionalText(
+    body.damage_refund_note,
+    "โน้ตสลิปคืนเงินประกัน",
+  );
+  if (!damageRefundRes.ok) return damageRefundRes;
+
   let specialRequests: string[] = [];
   if (body.special_requests !== undefined) {
     if (!Array.isArray(body.special_requests)) {
@@ -175,26 +316,38 @@ export function validateCreateBookingPayload(
       .filter(Boolean);
   }
 
-  const guestPhone =
-    typeof body.guest_phone === "string" ? body.guest_phone.trim() || null : null;
-  const remarks =
-    typeof body.remarks === "string" ? body.remarks.trim() || null : null;
+  const phoneRes = validateOptionalText(body.guest_phone, "เบอร์โทรศัพท์");
+  if (!phoneRes.ok) return phoneRes;
+
+  const remarksRes = validateOptionalText(body.remarks, "หมายเหตุ");
+  if (!remarksRes.ok) return remarksRes;
 
   return {
     ok: true,
     data: {
       guest_name: guestName,
-      guest_phone: guestPhone,
+      guest_phone: phoneRes.data,
+      primary_channel: primaryChannelRaw,
+      referral_source: referralSource,
       check_in: dateRes.data.checkIn,
       check_out: dateRes.data.checkOut,
       adults_count: adultsRes.data,
       kids_6_17_count: kids6Res.data,
       kids_under_6_count: kidsUnder6Res.data,
+      subtotal_price: subtotalPrice,
+      manual_discount: manualDiscountRes.data,
       total_price: totalPrice,
       deposit_amount: depositRes.data,
+      is_deposit_paid: isDepositPaidRes.data,
+      deposit_slip_note: depositSlipRes.data,
+      is_balance_paid: isBalancePaidRes.data,
+      balance_slip_note: balanceSlipRes.data,
+      is_damage_deposit_paid: isDamagePaidRes.data,
+      is_damage_deposit_refunded: isDamageRefundedRes.data,
+      damage_refund_note: damageRefundRes.data,
       status: statusRaw,
       special_requests: specialRequests,
-      remarks,
+      remarks: remarksRes.data,
     },
   };
 }
@@ -214,19 +367,32 @@ export function validateUpdateBookingPayload(
     const name =
       typeof body.guest_name === "string" ? body.guest_name.trim() : "";
     if (!name) {
-      return { ok: false, error: "ชื่อผู้เข้าพักต้องไม่ว่าง" };
+      return { ok: false, error: "ชื่อผู้จองต้องไม่ว่าง" };
     }
     updates.guest_name = name;
   }
 
   if (body.guest_phone !== undefined) {
-    if (body.guest_phone !== null && typeof body.guest_phone !== "string") {
-      return { ok: false, error: "เบอร์โทรศัพท์ไม่ถูกต้อง" };
+    const res = validateOptionalText(body.guest_phone, "เบอร์โทรศัพท์");
+    if (!res.ok) return res;
+    updates.guest_phone = res.data;
+  }
+
+  if (body.primary_channel !== undefined) {
+    if (!isValidPrimaryChannel(body.primary_channel)) {
+      return { ok: false, error: "ช่องทางหลักที่คุยกับลูกค้าไม่ถูกต้อง" };
     }
-    updates.guest_phone =
-      typeof body.guest_phone === "string"
-        ? body.guest_phone.trim() || null
-        : null;
+    updates.primary_channel = body.primary_channel;
+  }
+
+  if (body.referral_source !== undefined) {
+    if (body.referral_source === null || body.referral_source === "") {
+      updates.referral_source = null;
+    } else if (!isValidReferralSource(body.referral_source)) {
+      return { ok: false, error: "ช่องทางที่ลูกค้ารู้จักเราไม่ถูกต้อง" };
+    } else {
+      updates.referral_source = body.referral_source;
+    }
   }
 
   if (body.check_in !== undefined) {
@@ -290,6 +456,18 @@ export function validateUpdateBookingPayload(
     updates.kids_under_6_count = res.data;
   }
 
+  if (body.subtotal_price !== undefined) {
+    const res = validateMoneyAmount(body.subtotal_price, "ยอดรวมก่อนลดพิเศษ");
+    if (!res.ok) return res;
+    updates.subtotal_price = res.data;
+  }
+
+  if (body.manual_discount !== undefined) {
+    const res = validateMoneyAmount(body.manual_discount, "ส่วนลดพิเศษ");
+    if (!res.ok) return res;
+    updates.manual_discount = res.data;
+  }
+
   if (body.total_price !== undefined) {
     const res = validateMoneyAmount(body.total_price, "ยอดรวม");
     if (!res.ok) return res;
@@ -300,6 +478,63 @@ export function validateUpdateBookingPayload(
     const res = validateMoneyAmount(body.deposit_amount, "ยอดมัดจำ");
     if (!res.ok) return res;
     updates.deposit_amount = res.data;
+  }
+
+  if (body.is_deposit_paid !== undefined) {
+    const res = validateBooleanField(body.is_deposit_paid, "สถานะเงินมัดจำ");
+    if (!res.ok) return res;
+    updates.is_deposit_paid = res.data;
+  }
+
+  if (body.deposit_slip_note !== undefined) {
+    const res = validateOptionalText(body.deposit_slip_note, "โน้ตสลิปมัดจำ");
+    if (!res.ok) return res;
+    updates.deposit_slip_note = res.data;
+  }
+
+  if (body.is_balance_paid !== undefined) {
+    const res = validateBooleanField(
+      body.is_balance_paid,
+      "สถานะเงินส่วนที่เหลือ",
+    );
+    if (!res.ok) return res;
+    updates.is_balance_paid = res.data;
+  }
+
+  if (body.balance_slip_note !== undefined) {
+    const res = validateOptionalText(
+      body.balance_slip_note,
+      "โน้ตสลิปยอดที่เหลือ",
+    );
+    if (!res.ok) return res;
+    updates.balance_slip_note = res.data;
+  }
+
+  if (body.is_damage_deposit_paid !== undefined) {
+    const res = validateBooleanField(
+      body.is_damage_deposit_paid,
+      "สถานะค่าประกันความเสียหาย",
+    );
+    if (!res.ok) return res;
+    updates.is_damage_deposit_paid = res.data;
+  }
+
+  if (body.is_damage_deposit_refunded !== undefined) {
+    const res = validateBooleanField(
+      body.is_damage_deposit_refunded,
+      "สถานะการคืนเงินประกัน",
+    );
+    if (!res.ok) return res;
+    updates.is_damage_deposit_refunded = res.data;
+  }
+
+  if (body.damage_refund_note !== undefined) {
+    const res = validateOptionalText(
+      body.damage_refund_note,
+      "โน้ตสลิปคืนเงินประกัน",
+    );
+    if (!res.ok) return res;
+    updates.damage_refund_note = res.data;
   }
 
   if (body.status !== undefined) {
@@ -319,11 +554,9 @@ export function validateUpdateBookingPayload(
   }
 
   if (body.remarks !== undefined) {
-    if (body.remarks !== null && typeof body.remarks !== "string") {
-      return { ok: false, error: "หมายเหตุไม่ถูกต้อง" };
-    }
-    updates.remarks =
-      typeof body.remarks === "string" ? body.remarks.trim() || null : null;
+    const res = validateOptionalText(body.remarks, "หมายเหตุ");
+    if (!res.ok) return res;
+    updates.remarks = res.data;
   }
 
   return { ok: true, data: updates };

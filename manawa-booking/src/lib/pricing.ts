@@ -18,6 +18,7 @@ export const BASE_GUEST_QUOTA = 12;
 export const MAX_RECOMMENDED_GUESTS = 17;
 export const EXTRA_GUEST_RATE_PER_NIGHT = 900;
 export const MULTI_NIGHT_DISCOUNT = 2000;
+export const DAMAGE_DEPOSIT_AMOUNT = 5000;
 
 export const NIGHTLY_RATES: Record<NightRateType, number> = {
   weekday: 13900,
@@ -28,6 +29,28 @@ export const NIGHTLY_RATES: Record<NightRateType, number> = {
 };
 
 const THAI_DAY_SHORT = ["อา.", "จ.", "อ.", "พ.", "พฤ.", "ศ.", "ส."];
+
+export interface PaymentSplit {
+  deposit50Amount: number;
+  remaining50Amount: number;
+  damageDepositAmount: number;
+  remainingWithDamageDeposit: number;
+}
+
+export function computePaymentSplit(totalPrice: number): PaymentSplit {
+  const safeTotal = Math.max(0, Math.round(totalPrice * 100) / 100);
+  const deposit50Amount = Math.round(safeTotal * 0.5);
+  const remaining50Amount = Math.max(
+    0,
+    Math.round((safeTotal - deposit50Amount) * 100) / 100,
+  );
+  return {
+    deposit50Amount,
+    remaining50Amount,
+    damageDepositAmount: DAMAGE_DEPOSIT_AMOUNT,
+    remainingWithDamageDeposit: remaining50Amount + DAMAGE_DEPOSIT_AMOUNT,
+  };
+}
 
 export function isBuiltInNewYearDate(dateStr: string): boolean {
   const [, monthStr, dayStr] = dateStr.split("-");
@@ -138,7 +161,19 @@ export function calculateBookingPrice(
     discountReason = `ส่วนลดพักต่อเนื่อง ${nights} คืน`;
   }
 
-  const totalPrice = baseSubtotal + extraGuestTotal - discountAmount;
+  const subtotalBeforeManualDiscount =
+    baseSubtotal + extraGuestTotal - discountAmount;
+  const requestedManualDiscount =
+    typeof input.manualDiscount === "number" &&
+    Number.isFinite(input.manualDiscount)
+      ? Math.max(0, Math.round(input.manualDiscount * 100) / 100)
+      : 0;
+  const manualDiscount = Math.min(
+    subtotalBeforeManualDiscount,
+    requestedManualDiscount,
+  );
+  const totalPrice = Math.max(0, subtotalBeforeManualDiscount - manualDiscount);
+  const split = computePaymentSplit(totalPrice);
 
   return {
     checkIn: input.checkIn,
@@ -154,42 +189,48 @@ export function calculateBookingPrice(
     baseSubtotal,
     discountAmount,
     discountReason,
+    subtotalBeforeManualDiscount,
+    manualDiscount,
     hasSpecialDate,
     exceedsRecommendedCapacity: billableGuests > MAX_RECOMMENDED_GUESTS,
     totalPrice,
+    ...split,
     nightsBreakdown,
   };
 }
 
 export interface MasterTextOptions {
   isAvailable: boolean;
-  bankAccountInfo?: string;
 }
 
 export function buildMasterText(
   calc: PriceCalculation,
   options: MasterTextOptions = { isAvailable: true },
 ): string {
-  const guestParts = [`ผู้ใหญ่ ${calc.adultsCount} ท่าน`];
+  const guestLines = [`• ผู้ใหญ่ ${calc.adultsCount} ท่าน`];
   if (calc.kids6To17Count > 0) {
-    guestParts.push(`เด็ก (6–17 ปี) ${calc.kids6To17Count} ท่าน`);
+    guestLines.push(`• เด็ก (6–17 ปี) ${calc.kids6To17Count} ท่าน`);
   }
   if (calc.kidsUnder6Count > 0) {
-    guestParts.push(`เด็กเล็ก (<6 ปี) ${calc.kidsUnder6Count} ท่าน (ฟรี)`);
+    guestLines.push(`• เด็กเล็ก (<6 ปี) ${calc.kidsUnder6Count} ท่าน (ฟรี)`);
   }
 
   const nightLines = calc.nightsBreakdown.map(
-    (n) => `  • ${formatThaiDate(n.date)} (${n.label}): ${formatThb(n.baseRate)} บาท`,
+    (n) => `• ${formatThaiDate(n.date)} (${n.label}): ${formatThb(n.baseRate)} บาท`,
   );
 
   const lines: string[] = [
-    "🏡 Manawa Lakeside (พูลวิลล่าส่วนตัว ริมเขื่อนป่าสักฯ)",
+    "<< อัพเดทวันและราคา >>",
+    "",
     options.isAvailable
-      ? "✅ สถานะ: บ้านพักว่างพร้อมเข้าพัก"
-      : "⚠️ หมายเหตุ: ช่วงวันที่เลือกมีผู้จองแล้ว",
-    `📅 เช็คอิน: ${formatThaiDate(calc.checkIn)} (15:00 น.)`,
-    `📅 เช็คเอาท์: ${formatThaiDate(calc.checkOut)} (11:00 น.) — รวม ${calc.nights} คืน`,
-    `👥 ผู้เข้าพัก: ${guestParts.join(", ")}`,
+      ? "✅ บ้านพักว่างพร้อมเข้าพัก"
+      : "⚠️ ช่วงวันที่เลือกมีผู้จองแล้ว",
+    `• Check-in: ${formatThaiDate(calc.checkIn)} (15:00 น.)`,
+    `• Check-out: ${formatThaiDate(calc.checkOut)} (11:00 น.)`,
+    `• รวม ${calc.nights} คืน`,
+    "",
+    "👥 ผู้เข้าพัก:",
+    ...guestLines,
     "",
     "💰 รายละเอียดค่าใช้จ่าย (โปรเปิดตัว 2026):",
     ...nightLines,
@@ -197,7 +238,7 @@ export function buildMasterText(
 
   if (calc.extraGuests > 0) {
     lines.push(
-      `  • ค่าเสริมผู้เข้าพักเกิน ${BASE_GUEST_QUOTA} ท่าน (${calc.extraGuests} ท่าน × ${formatThb(
+      `• ค่าเสริมผู้เข้าพักเกิน ${BASE_GUEST_QUOTA} ท่าน (${calc.extraGuests} ท่าน × ${formatThb(
         calc.extraGuestRatePerNight,
       )} × ${calc.nights} คืน): +${formatThb(calc.extraGuestTotal)} บาท`,
     );
@@ -205,18 +246,16 @@ export function buildMasterText(
 
   if (calc.discountAmount > 0) {
     lines.push(
-      `  • ${calc.discountReason}: -${formatThb(calc.discountAmount)} บาท`,
+      `• ${calc.discountReason}: -${formatThb(calc.discountAmount)} บาท`,
     );
   }
 
-  lines.push("");
-  lines.push(`✨ ยอดรวมสุทธิ: ${formatThb(calc.totalPrice)} บาท`);
-
-  if (options.bankAccountInfo?.trim()) {
-    lines.push("");
-    lines.push("💳 ช่องทางโอนมัดจำเพื่อยืนยันการจอง:");
-    lines.push(options.bankAccountInfo.trim());
+  if (calc.manualDiscount > 0) {
+    lines.push(`• ส่วนลดพิเศษ: -${formatThb(calc.manualDiscount)} บาท`);
   }
+
+  lines.push("");
+  lines.push(`✨ ยอดรวม: ${formatThb(calc.totalPrice)} บาท`);
 
   return lines.join("\n");
 }

@@ -2,8 +2,11 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { AuthGuard } from "@/components/AuthGuard";
+import { BookingDetailModal } from "@/components/BookingDetailModal";
 import { BookingModal, type BookingDraft } from "@/components/BookingModal";
+import { CalendarBookingPopup } from "@/components/CalendarBookingPopup";
 import { useLiffAuth } from "@/components/LiffAuthProvider";
+import { buildBookingsCsv } from "@/lib/csv-export";
 import {
   addDays,
   diffNights,
@@ -11,9 +14,13 @@ import {
   formatThb,
   getTodayBangkokIso,
 } from "@/lib/dates";
+import { computePaymentSplit } from "@/lib/pricing";
 import {
   BOOKING_STATUS_META,
+  BOOKING_STATUS_ORDER,
   SPECIAL_DAY_TYPE_META,
+  isDateBlockingStatus,
+  isInactiveBookingStatus,
 } from "@/lib/status-meta";
 import type {
   Booking,
@@ -55,22 +62,27 @@ function getMonthRange(year: number, monthIndex: number) {
   return { firstDay, nextMonthStart, daysInMonth };
 }
 
-function bookingToDraft(b: Booking): BookingDraft {
-  return {
-    id: b.id,
-    guest_name: b.guest_name,
-    guest_phone: b.guest_phone ?? "",
-    check_in: b.check_in,
-    check_out: b.check_out,
-    adults_count: b.adults_count,
-    kids_6_17_count: b.kids_6_17_count,
-    kids_under_6_count: b.kids_under_6_count,
-    total_price: Number(b.total_price),
-    deposit_amount: Number(b.deposit_amount ?? 0),
-    status: b.status,
-    special_requests: b.special_requests ?? [],
-    remarks: b.remarks ?? "",
-  };
+function getPaidRoomAmount(b: Booking): number {
+  const total = Number(b.total_price);
+  const split = computePaymentSplit(total);
+  if (
+    b.is_balance_paid ||
+    b.status === "fully_paid" ||
+    b.status === "completed"
+  ) {
+    return total;
+  }
+  if (
+    b.is_deposit_paid ||
+    b.status === "deposit_paid" ||
+    b.status === "pay_at_checkin"
+  ) {
+    return split.deposit50Amount;
+  }
+  if (Number(b.deposit_amount ?? 0) > 0) {
+    return Math.min(total, Number(b.deposit_amount));
+  }
+  return 0;
 }
 
 function AdminContent() {
@@ -81,7 +93,14 @@ function AdminContent() {
   const [tab, setTab] = useState<AdminTab>("calendar");
   const [year, setYear] = useState(initYear);
   const [monthIndex, setMonthIndex] = useState(initMonth - 1);
+
+  // Table-specific filters (Slide 10: Month/Year dropdown + Search)
+  const [tableYearFilter, setTableYearFilter] = useState<"all" | number>("all");
+  const [tableMonthFilter, setTableMonthFilter] = useState<"all" | number>(
+    "all",
+  );
   const [statusFilter, setStatusFilter] = useState<"all" | BookingStatus>("all");
+  const [searchQuery, setSearchQuery] = useState("");
 
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [specialDates, setSpecialDates] = useState<SpecialDate[]>([]);
@@ -89,13 +108,27 @@ function AdminContent() {
   const [error, setError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
 
-  const [modalDraft, setModalDraft] = useState<BookingDraft | null>(null);
+  // Popups: Create new booking, Read-only Calendar Popup (Slide 9), Detailed Report Popup (Slide 10)
+  const [createDraft, setCreateDraft] = useState<BookingDraft | null>(null);
+  const [calendarPopupBooking, setCalendarPopupBooking] =
+    useState<Booking | null>(null);
+  const [detailBooking, setDetailBooking] = useState<Booking | null>(null);
 
   const [newSpecialDate, setNewSpecialDate] = useState(today);
   const [newSpecialType, setNewSpecialType] =
     useState<SpecialDayType>("holiday");
   const [newSpecialLabel, setNewSpecialLabel] = useState("");
   const [savingSpecial, setSavingSpecial] = useState(false);
+
+  const yearOptions = useMemo(() => {
+    const start = initYear - 3;
+    const end = initYear + 4;
+    const list: number[] = [];
+    for (let y = start; y <= end; y += 1) {
+      list.push(y);
+    }
+    return list;
+  }, [initYear]);
 
   const { firstDay, nextMonthStart, daysInMonth } = useMemo(
     () => getMonthRange(year, monthIndex),
@@ -170,68 +203,101 @@ function AdminContent() {
     [specialDates],
   );
 
+  // Filtered bookings for Table View (Month / Year / Search)
+  const displayedBookings = useMemo(() => {
+    if (tab !== "table") return bookings;
+
+    const q = searchQuery.trim().toLowerCase();
+    return bookings.filter((b) => {
+      const [bYearStr, bMonthStr] = b.check_in.split("-");
+      const bYear = Number(bYearStr);
+      const bMonthIndex = Number(bMonthStr) - 1;
+
+      if (tableYearFilter !== "all" && bYear !== tableYearFilter) {
+        return false;
+      }
+      if (tableMonthFilter !== "all" && bMonthIndex !== tableMonthFilter) {
+        return false;
+      }
+      if (!q) return true;
+
+      const haystack = [
+        b.booking_no,
+        b.guest_name,
+        b.guest_phone,
+        b.primary_channel,
+        b.referral_source,
+        ...(b.special_requests ?? []),
+        b.remarks,
+        b.deposit_slip_note,
+        b.balance_slip_note,
+        b.damage_refund_note,
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+
+      return haystack.includes(q);
+    });
+  }, [bookings, searchQuery, tab, tableMonthFilter, tableYearFilter]);
+
+  // Single-row KPI metrics (Slide 8: จำนวนรายการ | จำนวนคืนรวม | ยอดรวมการจอง | ยอดค้างรับ)
   const kpi = useMemo(() => {
-    const active = bookings.filter((b) => b.status !== "cancelled");
+    const source = tab === "table" ? displayedBookings : bookings;
+    const active = source.filter((b) => !isInactiveBookingStatus(b.status));
+    const totalNights = active.reduce(
+      (sum, b) => sum + Math.max(0, diffNights(b.check_in, b.check_out)),
+      0,
+    );
     const totalRevenue = active.reduce(
       (sum, b) => sum + Number(b.total_price),
       0,
     );
-    const received = active.reduce(
-      (sum, b) =>
-        sum +
-        (b.status === "fully_paid"
-          ? Number(b.total_price)
-          : Number(b.deposit_amount ?? 0)),
-      0,
-    );
+    const received = active.reduce((sum, b) => sum + getPaidRoomAmount(b), 0);
+
     return {
       activeCount: active.length,
+      totalNights,
       totalRevenue,
       outstanding: Math.max(0, totalRevenue - received),
     };
-  }, [bookings]);
-
-  const changeMonth = (delta: number) => {
-    const next = new Date(Date.UTC(year, monthIndex + delta, 1));
-    setLoading(true);
-    setYear(next.getUTCFullYear());
-    setMonthIndex(next.getUTCMonth());
-  };
+  }, [bookings, displayedBookings, tab]);
 
   const openNewBooking = (checkInDate = today) => {
-    setModalDraft({
+    const safeCheckIn = checkInDate < today ? today : checkInDate;
+    setCreateDraft({
       guest_name: "",
       guest_phone: "",
-      check_in: checkInDate,
-      check_out: addDays(checkInDate, 1),
+      primary_channel: "LINE OA",
+      referral_source: "",
+      check_in: safeCheckIn,
+      check_out: addDays(safeCheckIn, 1),
       adults_count: 10,
       kids_6_17_count: 0,
       kids_under_6_count: 0,
+      subtotal_price: 13900,
+      manual_discount: 0,
       total_price: 13900,
-      deposit_amount: 0,
+      is_deposit_paid: false,
+      is_balance_paid: false,
+      is_damage_deposit_paid: false,
       status: "pending_deposit",
       special_requests: [],
       remarks: "",
     });
   };
 
-  const handleQuickStatusChange = async (
-    bookingId: string,
-    nextStatus: BookingStatus,
-  ) => {
-    setError(null);
-    const res = await apiFetch(`/api/bookings/${bookingId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ status: nextStatus }),
-    });
-    const data = (await res.json()) as { booking?: Booking; error?: string };
-    if (!res.ok || !data.booking) {
-      setError(data.error ?? "อัปเดตสถานะไม่สำเร็จ");
-      return;
-    }
-    setBookings((prev) =>
-      prev.map((b) => (b.id === bookingId ? data.booking! : b)),
-    );
+  const handleExportCsv = () => {
+    const csvContent = buildBookingsCsv(displayedBookings);
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `manawa-bookings-${today}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   const handleSaveSpecialDate = async (e: React.FormEvent) => {
@@ -288,69 +354,20 @@ function AdminContent() {
   }
 
   return (
-    <div className="animate-fade-up space-y-5">
-      {/* Header & Actions */}
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#C2A66E]/45 bg-[#eadfc7]/55 px-3 py-0.5 text-[11px] font-semibold text-[#132E25]">
-            Admin Console • Manawa Lakeside
-          </span>
-          <h1 className="mt-2 text-2xl font-bold text-[#132E25] sm:text-3xl">
-            ปฏิทิน &amp; รายการจอง
-          </h1>
-          <p className="text-sm text-[#5a6862]">
-            จัดการการจอง อัปเดตสถานะมัดจำ และกำหนดวันหยุดพิเศษ
-          </p>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => openNewBooking(today)}
-          className="rounded-xl bg-[#6B7A3B] px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:-translate-y-0.5 hover:bg-[#58652f] active:scale-[0.98]"
-        >
-          + สร้างการจองใหม่
-        </button>
+    <div className="animate-fade-up space-y-4">
+      {/* Compact Header (no create button so calendar stays top-most) */}
+      <div>
+        <h1 className="text-xl font-bold text-[#132E25] sm:text-2xl">
+          ปฏิทิน &amp; รายการจอง
+        </h1>
+        <p className="text-xs text-[#5a6862]">
+          คลิกปฏิทินเพื่อดูสรุป/ก๊อปข้อความ • คลิกแถวในตารางเพื่อดู Detailed
+          Report และแก้ไข
+        </p>
       </div>
 
-      {/* Compact KPI Summary */}
-      {tab !== "special_dates" && (
-        <div className="grid gap-3 sm:grid-cols-3">
-          <div className="manawa-card rounded-2xl px-4 py-3.5">
-            <div className="text-xs font-medium text-[#5a6862]">
-              {tab === "calendar"
-                ? `การจองเดือน${THAI_MONTH_NAMES[monthIndex]}`
-                : "การจองทั้งหมดที่แสดง"}
-            </div>
-            <div className="tabular-nums mt-1 font-display text-2xl font-bold text-[#132E25]">
-              {kpi.activeCount}{" "}
-              <span className="font-sans text-xs font-medium text-[#5a6862]">
-                รายการ (ไม่รวมยกเลิก)
-              </span>
-            </div>
-          </div>
-
-          <div className="manawa-card rounded-2xl px-4 py-3.5">
-            <div className="text-xs font-medium text-[#5a6862]">
-              ยอดรวมการจอง
-            </div>
-            <div className="tabular-nums mt-1 font-display text-2xl font-bold text-[#132E25]">
-              ฿{formatThb(kpi.totalRevenue)}
-            </div>
-          </div>
-
-          <div className="manawa-card rounded-2xl px-4 py-3.5">
-            <div className="text-xs font-medium text-[#5a6862]">
-              ยอดค้างรับ (หลังหักมัดจำ)
-            </div>
-            <div className="tabular-nums mt-1 font-display text-2xl font-bold text-[#6B7A3B]">
-              ฿{formatThb(kpi.outstanding)}
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Tabs + Controls */}
-      <div className="manawa-card flex flex-wrap items-center justify-between gap-3 rounded-2xl p-3">
+      <div className="manawa-card flex flex-wrap items-center justify-between gap-2.5 rounded-2xl p-2.5">
         <div className="flex flex-wrap gap-1.5">
           {(
             [
@@ -362,8 +379,11 @@ function AdminContent() {
             <button
               key={item.id}
               type="button"
-              onClick={() => setTab(item.id)}
-              className={`rounded-xl px-3.5 py-1.5 text-sm font-semibold transition ${
+              onClick={() => {
+                setLoading(true);
+                setTab(item.id);
+              }}
+              className={`rounded-xl px-3.5 py-1.5 text-xs font-semibold transition sm:text-sm ${
                 tab === item.id
                   ? "bg-[#132E25] text-white shadow-2xs"
                   : "text-[#132E25] hover:bg-[#FAF8F4]"
@@ -374,46 +394,128 @@ function AdminContent() {
           ))}
         </div>
 
-        {tab !== "special_dates" && (
+        {/* Calendar Controls: Month Dropdown + Year Dropdown + Status */}
+        {tab === "calendar" && (
           <div className="flex flex-wrap items-center gap-2">
-            {tab === "calendar" && (
-              <div className="flex items-center gap-1 rounded-xl border border-[#e1dacb] bg-[#FAF8F4] px-2 py-1">
-                <button
-                  type="button"
-                  onClick={() => changeMonth(-1)}
-                  className="rounded-lg px-2 py-0.5 text-sm font-bold text-[#132E25] transition hover:bg-white"
-                >
-                  ‹
-                </button>
-                <span className="min-w-[136px] text-center text-sm font-semibold text-[#132E25]">
-                  {THAI_MONTH_NAMES[monthIndex]} {year + 543}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => changeMonth(1)}
-                  className="rounded-lg px-2 py-0.5 text-sm font-bold text-[#132E25] transition hover:bg-white"
-                >
-                  ›
-                </button>
-              </div>
-            )}
+            <select
+              value={monthIndex}
+              onChange={(e) => {
+                setLoading(true);
+                setMonthIndex(Number(e.target.value));
+              }}
+              aria-label="เลือกเดือน"
+              className="rounded-xl border border-[#e1dacb] bg-[#FAF8F4] px-3 py-1.5 text-xs font-semibold text-[#132E25] outline-none focus:border-[#6B7A3B] sm:text-sm"
+            >
+              {THAI_MONTH_NAMES.map((mName, idx) => (
+                <option key={mName} value={idx}>
+                  {mName}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={year}
+              onChange={(e) => {
+                setLoading(true);
+                setYear(Number(e.target.value));
+              }}
+              aria-label="เลือกปี"
+              className="tabular-nums rounded-xl border border-[#e1dacb] bg-[#FAF8F4] px-3 py-1.5 text-xs font-semibold text-[#132E25] outline-none focus:border-[#6B7A3B] sm:text-sm"
+            >
+              {yearOptions.map((y) => (
+                <option key={y} value={y}>
+                  พ.ศ. {y + 543}
+                </option>
+              ))}
+            </select>
 
             <select
               value={statusFilter}
-              onChange={(e) =>
-                setStatusFilter(e.target.value as "all" | BookingStatus)
-              }
+              onChange={(e) => {
+                setLoading(true);
+                setStatusFilter(e.target.value as "all" | BookingStatus);
+              }}
               className="rounded-xl border border-[#e1dacb] bg-[#FAF8F4] px-3 py-1.5 text-xs font-semibold text-[#132E25] outline-none focus:border-[#6B7A3B]"
             >
               <option value="all">ทุกสถานะ</option>
-              {(Object.keys(BOOKING_STATUS_META) as BookingStatus[]).map(
-                (key) => (
-                  <option key={key} value={key}>
-                    {BOOKING_STATUS_META[key].label}
-                  </option>
-                ),
-              )}
+              {BOOKING_STATUS_ORDER.map((key) => (
+                <option key={key} value={key}>
+                  {BOOKING_STATUS_META[key].label}
+                </option>
+              ))}
             </select>
+          </div>
+        )}
+
+        {/* Table Controls: Search + Month/Year Dropdown + Status + CSV Export (Slide 10) */}
+        {tab === "table" && (
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="🔍 ค้นหาชื่อ, Booking No., เบอร์, คำขอ..."
+              className="w-52 rounded-xl border border-[#e1dacb] bg-[#FAF8F4] px-3 py-1.5 text-xs text-[#132E25] outline-none transition focus:border-[#6B7A3B] focus:bg-white sm:w-60"
+            />
+
+            <select
+              value={tableMonthFilter}
+              onChange={(e) =>
+                setTableMonthFilter(
+                  e.target.value === "all" ? "all" : Number(e.target.value),
+                )
+              }
+              className="rounded-xl border border-[#e1dacb] bg-[#FAF8F4] px-2.5 py-1.5 text-xs font-semibold text-[#132E25] outline-none focus:border-[#6B7A3B]"
+            >
+              <option value="all">ทุกเดือน</option>
+              {THAI_MONTH_NAMES.map((mName, idx) => (
+                <option key={mName} value={idx}>
+                  {mName}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={tableYearFilter}
+              onChange={(e) =>
+                setTableYearFilter(
+                  e.target.value === "all" ? "all" : Number(e.target.value),
+                )
+              }
+              className="tabular-nums rounded-xl border border-[#e1dacb] bg-[#FAF8F4] px-2.5 py-1.5 text-xs font-semibold text-[#132E25] outline-none focus:border-[#6B7A3B]"
+            >
+              <option value="all">ทุกปี</option>
+              {yearOptions.map((y) => (
+                <option key={y} value={y}>
+                  พ.ศ. {y + 543}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={statusFilter}
+              onChange={(e) => {
+                setLoading(true);
+                setStatusFilter(e.target.value as "all" | BookingStatus);
+              }}
+              className="rounded-xl border border-[#e1dacb] bg-[#FAF8F4] px-2.5 py-1.5 text-xs font-semibold text-[#132E25] outline-none focus:border-[#6B7A3B]"
+            >
+              <option value="all">ทุกสถานะ</option>
+              {BOOKING_STATUS_ORDER.map((key) => (
+                <option key={key} value={key}>
+                  {BOOKING_STATUS_META[key].label}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={handleExportCsv}
+              disabled={displayedBookings.length === 0}
+              className="rounded-xl border border-[#132E25]/20 bg-white px-3 py-1.5 text-xs font-semibold text-[#132E25] transition hover:border-[#6B7A3B] hover:bg-[#FAF8F4] disabled:opacity-40"
+            >
+              ⬇ Export CSV
+            </button>
           </div>
         )}
       </div>
@@ -427,7 +529,7 @@ function AdminContent() {
       {/* Legend */}
       {tab === "calendar" && (
         <div className="flex flex-wrap items-center gap-3 text-xs text-[#5a6862]">
-          {(Object.keys(BOOKING_STATUS_META) as BookingStatus[]).map((key) => (
+          {BOOKING_STATUS_ORDER.map((key) => (
             <span key={key} className="inline-flex items-center gap-1.5">
               <span
                 className={`h-2.5 w-2.5 rounded-full ${BOOKING_STATUS_META[key].dotClass}`}
@@ -438,13 +540,13 @@ function AdminContent() {
         </div>
       )}
 
-      {/* Calendar View */}
+      {/* Calendar View (Read-only booking click -> CalendarBookingPopup) */}
       {tab === "calendar" && (
         <div className="manawa-card overflow-x-auto rounded-3xl">
           <div className="min-w-[680px]">
             <div className="grid grid-cols-7 border-b border-[#e1dacb] bg-[#FAF8F4] text-center text-xs font-bold text-[#132E25]">
               {WEEKDAYS.map((w) => (
-                <div key={w} className="py-3">
+                <div key={w} className="py-2.5">
                   {w}
                 </div>
               ))}
@@ -456,7 +558,7 @@ function AdminContent() {
                   return (
                     <div
                       key={`empty-${idx}`}
-                      className="min-h-[110px] border-r border-b border-[#ece5d7] bg-[#faf8f4]/70"
+                      className="min-h-[104px] border-r border-b border-[#ece5d7] bg-[#faf8f4]/70"
                     />
                   );
                 }
@@ -465,6 +567,9 @@ function AdminContent() {
                 const dayBookings = bookings.filter(
                   (b) => b.check_in <= iso && b.check_out > iso,
                 );
+                const hasBlockingBooking = dayBookings.some((b) =>
+                  isDateBlockingStatus(b.status),
+                );
                 const special = specialMap.get(iso);
                 const isToday = iso === today;
 
@@ -472,10 +577,12 @@ function AdminContent() {
                   <div
                     key={iso}
                     onClick={() => {
-                      if (dayBookings.length === 0) openNewBooking(iso);
+                      if (!hasBlockingBooking && iso >= today) {
+                        openNewBooking(iso);
+                      }
                     }}
-                    className={`min-h-[110px] border-r border-b border-[#ece5d7] p-2 transition-colors ${
-                      dayBookings.length === 0
+                    className={`min-h-[104px] border-r border-b border-[#ece5d7] p-2 transition-colors ${
+                      !hasBlockingBooking && iso >= today
                         ? "cursor-pointer hover:bg-[#FAF8F4]"
                         : "bg-white"
                     }`}
@@ -513,7 +620,7 @@ function AdminContent() {
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setModalDraft(bookingToDraft(b));
+                              setCalendarPopupBooking(b);
                             }}
                             className={`block w-full truncate rounded-lg border border-l-4 px-2 py-1 text-left text-[11px] font-semibold transition hover:brightness-95 ${meta.calendarClass}`}
                           >
@@ -531,134 +638,75 @@ function AdminContent() {
         </div>
       )}
 
-      {/* Table / List View */}
+      {/* Compact 4-Column Table View (Slide 10: Booking No., ชื่อ, สถานะ, เช็คอิน-เอาท์ จำนวนคืน + Row Click Detailed Report) */}
       {tab === "table" && (
         <div className="manawa-card overflow-x-auto rounded-3xl">
-          <table className="min-w-full divide-y divide-[#ece5d7] text-left text-xs">
-            <thead className="bg-[#FAF8F4] text-[#132E25]">
+          <table className="min-w-full divide-y divide-[#ece5d7] text-left text-xs sm:text-sm">
+            <thead className="bg-[#FAF8F4] text-xs text-[#132E25]">
               <tr>
-                <th className="px-4 py-3.5 font-bold">เช็คอิน – เช็คเอาท์</th>
-                <th className="px-4 py-3.5 font-bold">ชื่อผู้จอง / เบอร์โทร</th>
-                <th className="px-4 py-3.5 font-bold">ผู้เข้าพัก</th>
-                <th className="px-4 py-3.5 font-bold">ยอดรวม / มัดจำ</th>
+                <th className="px-4 py-3.5 font-bold">Booking No.</th>
+                <th className="px-4 py-3.5 font-bold">ชื่อ</th>
                 <th className="px-4 py-3.5 font-bold">สถานะ</th>
-                <th className="px-4 py-3.5 font-bold">คำขอพิเศษ / หมายเหตุ</th>
-                <th className="px-4 py-3.5 text-right font-bold">จัดการ</th>
+                <th className="px-4 py-3.5 font-bold">
+                  เช็คอิน – เช็คเอาท์ (จำนวนคืน)
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#ece5d7]">
               {loading ? (
                 <tr>
                   <td
-                    colSpan={7}
-                    className="px-4 py-10 text-center text-[#5a6862]"
+                    colSpan={4}
+                    className="px-4 py-10 text-center text-xs text-[#5a6862]"
                   >
                     กำลังโหลดข้อมูล...
                   </td>
                 </tr>
-              ) : bookings.length === 0 ? (
+              ) : displayedBookings.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={7}
-                    className="px-4 py-10 text-center text-[#5a6862]"
+                    colSpan={4}
+                    className="px-4 py-10 text-center text-xs text-[#5a6862]"
                   >
-                    ยังไม่มีรายการจองในตัวกรองนี้
+                    ไม่พบรายการจองในตัวกรองนี้
                   </td>
                 </tr>
               ) : (
-                bookings.map((b) => {
+                displayedBookings.map((b) => {
                   const nights = diffNights(b.check_in, b.check_out);
-                  const remaining = Math.max(
-                    0,
-                    Number(b.total_price) - Number(b.deposit_amount ?? 0),
-                  );
+                  const statusMeta = BOOKING_STATUS_META[b.status];
                   return (
                     <tr
                       key={b.id}
-                      className="transition-colors hover:bg-[#FAF8F4]"
+                      onClick={() => setDetailBooking(b)}
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setDetailBooking(b);
+                        }
+                      }}
+                      className="cursor-pointer transition-colors hover:bg-[#FAF8F4] focus:bg-[#FAF8F4] focus:outline-none"
                     >
-                      <td className="tabular-nums whitespace-nowrap px-4 py-3.5">
-                        <div className="font-semibold text-[#132E25]">
-                          {formatThaiDate(b.check_in, false)}
-                        </div>
-                        <div className="text-[#5a6862]">
-                          ถึง {formatThaiDate(b.check_out, false)} ({nights} คืน)
-                        </div>
+                      <td className="tabular-nums whitespace-nowrap px-4 py-3.5 font-bold text-[#132E25]">
+                        {b.booking_no || b.id.slice(0, 8)}
                       </td>
-                      <td className="px-4 py-3.5">
-                        <div className="font-semibold text-[#132E25]">
-                          {b.guest_name}
-                        </div>
-                        {b.guest_phone && (
-                          <div className="tabular-nums text-[#5a6862]">
-                            {b.guest_phone}
-                          </div>
-                        )}
+                      <td className="px-4 py-3.5 font-semibold text-[#132E25]">
+                        {b.guest_name}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3.5">
+                        <span
+                          className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${statusMeta.badgeClass}`}
+                        >
+                          {statusMeta.label}
+                        </span>
                       </td>
                       <td className="tabular-nums whitespace-nowrap px-4 py-3.5 text-[#132E25]">
-                        ผู้ใหญ่ {b.adults_count}
-                        {b.kids_6_17_count > 0 && `, เด็ก ${b.kids_6_17_count}`}
-                        {b.kids_under_6_count > 0 &&
-                          `, เล็ก ${b.kids_under_6_count}`}
-                      </td>
-                      <td className="tabular-nums whitespace-nowrap px-4 py-3.5">
-                        <div className="font-bold text-[#132E25]">
-                          {formatThb(Number(b.total_price))} ฿
-                        </div>
-                        <div className="text-[#5a6862]">
-                          มัดจำ {formatThb(Number(b.deposit_amount ?? 0))} •
-                          ค้าง {formatThb(remaining)}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3.5">
-                        <select
-                          value={b.status}
-                          onChange={(e) =>
-                            void handleQuickStatusChange(
-                              b.id,
-                              e.target.value as BookingStatus,
-                            )
-                          }
-                          className={`rounded-xl border px-2.5 py-1 text-xs font-semibold outline-none ${
-                            BOOKING_STATUS_META[b.status].badgeClass
-                          }`}
-                        >
-                          {(
-                            Object.keys(BOOKING_STATUS_META) as BookingStatus[]
-                          ).map((key) => (
-                            <option key={key} value={key}>
-                              {BOOKING_STATUS_META[key].label}
-                            </option>
-                          ))}
-                        </select>
-                      </td>
-                      <td className="max-w-[220px] px-4 py-3.5">
-                        {b.special_requests?.length > 0 && (
-                          <div className="flex flex-wrap gap-1">
-                            {b.special_requests.map((tag) => (
-                              <span
-                                key={tag}
-                                className="rounded-full border border-[#e1dacb] bg-[#FAF8F4] px-2 py-0.5 text-[10px] font-medium text-[#132E25]"
-                              >
-                                {tag}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                        {b.remarks && (
-                          <p className="mt-1 truncate text-[#5a6862]">
-                            {b.remarks}
-                          </p>
-                        )}
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-3.5 text-right">
-                        <button
-                          type="button"
-                          onClick={() => setModalDraft(bookingToDraft(b))}
-                          className="rounded-xl border border-[#e1dacb] bg-white px-3 py-1.5 font-semibold text-[#132E25] transition hover:border-[#6B7A3B] hover:bg-[#FAF8F4]"
-                        >
-                          แก้ไข
-                        </button>
+                        {formatThaiDate(b.check_in, false)} –{" "}
+                        {formatThaiDate(b.check_out, false)}{" "}
+                        <span className="font-semibold text-[#6B7A3B]">
+                          ({nights} คืน)
+                        </span>
                       </td>
                     </tr>
                   );
@@ -666,6 +714,51 @@ function AdminContent() {
               )}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {/* Single-Row Horizontal KPI Bar (moved below Calendar & Table) */}
+      {tab !== "special_dates" && (
+        <div className="manawa-card grid grid-cols-2 divide-y divide-[#ece5d7] rounded-2xl sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+          <div className="px-4 py-2.5">
+            <div className="text-[11px] font-medium text-[#5a6862]">
+              {tab === "calendar"
+                ? `รวมรายการ (${THAI_MONTH_NAMES[monthIndex]})`
+                : "รวมรายการที่แสดง"}
+            </div>
+            <div className="tabular-nums mt-0.5 text-lg font-bold text-[#132E25] sm:text-xl">
+              {kpi.activeCount}{" "}
+              <span className="text-xs font-normal text-[#5a6862]">รายการ</span>
+            </div>
+          </div>
+
+          <div className="px-4 py-2.5">
+            <div className="text-[11px] font-medium text-[#5a6862]">
+              รวมจำนวนคืน
+            </div>
+            <div className="tabular-nums mt-0.5 text-lg font-bold text-[#132E25] sm:text-xl">
+              {kpi.totalNights}{" "}
+              <span className="text-xs font-normal text-[#5a6862]">คืน</span>
+            </div>
+          </div>
+
+          <div className="px-4 py-2.5">
+            <div className="text-[11px] font-medium text-[#5a6862]">
+              ยอดรวมการจอง
+            </div>
+            <div className="tabular-nums mt-0.5 text-lg font-bold text-[#132E25] sm:text-xl">
+              ฿{formatThb(kpi.totalRevenue)}
+            </div>
+          </div>
+
+          <div className="px-4 py-2.5">
+            <div className="text-[11px] font-medium text-[#5a6862]">
+              ยอดค้างรับ
+            </div>
+            <div className="tabular-nums mt-0.5 text-lg font-bold text-[#6B7A3B] sm:text-xl">
+              ฿{formatThb(kpi.outstanding)}
+            </div>
+          </div>
         </div>
       )}
 
@@ -785,17 +878,45 @@ function AdminContent() {
         </div>
       )}
 
-      {modalDraft && (
+      {/* Create Booking Modal (Slides 6 & 7) */}
+      {createDraft && (
         <BookingModal
-          open={Boolean(modalDraft)}
-          initialData={modalDraft}
-          onClose={() => setModalDraft(null)}
+          open={Boolean(createDraft)}
+          initialData={createDraft}
+          onClose={() => setCreateDraft(null)}
           onSaved={() => {
-            setModalDraft(null);
+            triggerReload();
+          }}
+        />
+      )}
+
+      {/* Calendar Read-Only Popup (Slide 9) */}
+      {calendarPopupBooking && (
+        <CalendarBookingPopup
+          booking={calendarPopupBooking}
+          onClose={() => setCalendarPopupBooking(null)}
+          onOpenInTable={(b) => {
+            setCalendarPopupBooking(null);
+            setTab("table");
+            setDetailBooking(b);
+          }}
+        />
+      )}
+
+      {/* Table Detailed Report & Edit Modal (Slide 10) */}
+      {detailBooking && (
+        <BookingDetailModal
+          booking={detailBooking}
+          onClose={() => setDetailBooking(null)}
+          onUpdated={(updated) => {
+            setDetailBooking(null);
+            setBookings((prev) =>
+              prev.map((b) => (b.id === updated.id ? updated : b)),
+            );
             triggerReload();
           }}
           onDeleted={(deletedId) => {
-            setModalDraft(null);
+            setDetailBooking(null);
             setBookings((prev) => prev.filter((b) => b.id !== deletedId));
           }}
         />

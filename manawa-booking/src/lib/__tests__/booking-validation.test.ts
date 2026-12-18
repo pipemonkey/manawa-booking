@@ -7,22 +7,34 @@ import {
   validateDateRange,
   validateUpdateBookingPayload,
 } from "../booking-validation";
+import {
+  type PaymentSyncResult,
+  syncPaymentFlagsWithStatus,
+  updatePaymentFlagAndSyncStatus,
+} from "../status-meta";
 
 const FIXED_TODAY = "2026-12-12";
 
 describe("booking-validation: positive cases", () => {
-  it("accepts a valid future booking and trims text fields", () => {
+  it("accepts a valid future booking with channels, discount, checkboxes, and trims text fields", () => {
     const res = validateCreateBookingPayload(
       {
         guest_name: "  คุณสมชาย  ",
         guest_phone: " 0812345678 ",
+        primary_channel: "FB",
+        referral_source: "KOL",
         check_in: "2026-12-20",
         check_out: "2026-12-22",
         adults_count: 10,
         kids_6_17_count: 2,
         kids_under_6_count: 1,
-        deposit_amount: 5000,
-        status: "pending_deposit",
+        subtotal_price: 31800,
+        manual_discount: 1800,
+        is_deposit_paid: true,
+        deposit_slip_note: " กสิกร 15,000 18/12 10:00 ",
+        is_balance_paid: false,
+        is_damage_deposit_paid: false,
+        status: "pay_at_checkin",
         special_requests: [" หมูกระทะ ", "", "  "],
         remarks: " มาถึง 15:30 ",
       },
@@ -33,14 +45,55 @@ describe("booking-validation: positive cases", () => {
     if (!res.ok) return;
     assert.equal(res.data.guest_name, "คุณสมชาย");
     assert.equal(res.data.guest_phone, "0812345678");
+    assert.equal(res.data.primary_channel, "FB");
+    assert.equal(res.data.referral_source, "KOL");
+    assert.equal(res.data.subtotal_price, 31800);
+    assert.equal(res.data.manual_discount, 1800);
     assert.equal(res.data.total_price, null);
+    assert.equal(res.data.is_deposit_paid, true);
+    assert.equal(res.data.deposit_slip_note, "กสิกร 15,000 18/12 10:00");
+    assert.equal(res.data.status, "pay_at_checkin");
     assert.deepEqual(res.data.special_requests, ["หมูกระทะ"]);
     assert.equal(res.data.remarks, "มาถึง 15:30");
   });
 
-  it("allows PATCH status/remarks on an existing past booking when check_in is unchanged", () => {
+  it("accepts all 7 booking statuses and defaults channel to LINE OA", () => {
+    for (const st of [
+      "pending_deposit",
+      "deposit_paid",
+      "fully_paid",
+      "pay_at_checkin",
+      "completed",
+      "cancelled",
+      "no_show",
+    ]) {
+      const res = validateCreateBookingPayload(
+        {
+          guest_name: "Guest",
+          check_in: "2026-12-20",
+          check_out: "2026-12-21",
+          status: st,
+        },
+        FIXED_TODAY,
+      );
+      assert.equal(res.ok, true);
+      if (res.ok) {
+        assert.equal(res.data.primary_channel, "LINE OA");
+        assert.equal(res.data.referral_source, null);
+      }
+    }
+  });
+
+  it("allows PATCH status/slip notes/damage refund on an existing past booking when check_in is unchanged", () => {
     const res = validateUpdateBookingPayload(
-      { status: "fully_paid", deposit_amount: 13900 },
+      {
+        status: "completed",
+        is_balance_paid: true,
+        balance_slip_note: "SCB 20,000",
+        is_damage_deposit_paid: true,
+        is_damage_deposit_refunded: true,
+        damage_refund_note: "คืนเต็ม 5,000",
+      },
       { check_in: "2026-12-01", check_out: "2026-12-02" },
       FIXED_TODAY,
     );
@@ -49,6 +102,29 @@ describe("booking-validation: positive cases", () => {
 });
 
 describe("booking-validation: negative cases (weird & invalid inputs)", () => {
+  it("rejects invalid primary_channel or referral_source", () => {
+    const base = {
+      guest_name: "Guest",
+      check_in: "2026-12-20",
+      check_out: "2026-12-21",
+    };
+
+    assert.equal(
+      validateCreateBookingPayload(
+        { ...base, primary_channel: "WhatsApp" },
+        FIXED_TODAY,
+      ).ok,
+      false,
+    );
+    assert.equal(
+      validateCreateBookingPayload(
+        { ...base, referral_source: "Billboard" },
+        FIXED_TODAY,
+      ).ok,
+      false,
+    );
+  });
+
   it("rejects past check_in date on create", () => {
     const res = validateCreateBookingPayload(
       {
@@ -141,7 +217,7 @@ describe("booking-validation: negative cases (weird & invalid inputs)", () => {
     }
   });
 
-  it("rejects negative, NaN, or non-numeric prices and deposits", () => {
+  it("rejects negative, NaN, or non-numeric prices, discounts, and deposits", () => {
     const base = {
       guest_name: "Test",
       check_in: "2026-12-20",
@@ -152,6 +228,13 @@ describe("booking-validation: negative cases (weird & invalid inputs)", () => {
       assert.equal(
         validateCreateBookingPayload(
           { ...base, total_price: badMoney },
+          FIXED_TODAY,
+        ).ok,
+        false,
+      );
+      assert.equal(
+        validateCreateBookingPayload(
+          { ...base, manual_discount: badMoney },
           FIXED_TODAY,
         ).ok,
         false,
@@ -250,5 +333,90 @@ describe("booking-validation: boundary cases & DB error mapping", () => {
 
     const overflowRes = handleSupabaseError({ code: "22003" }, "fallback");
     assert.equal(overflowRes.status, 400);
+  });
+});
+
+describe("payment checkboxes <-> booking status 2-way sync", () => {
+  it("transitions forward and reverts backward when ticking/unticking checkboxes", () => {
+    let state: PaymentSyncResult = {
+      is_deposit_paid: false,
+      is_balance_paid: false,
+      is_damage_deposit_paid: false,
+      is_damage_deposit_refunded: false,
+      status: "pending_deposit",
+    };
+
+    // 1. Tick deposit -> deposit_paid
+    state = updatePaymentFlagAndSyncStatus(state, "is_deposit_paid", true);
+    assert.equal(state.status, "deposit_paid");
+
+    // 2. Untick deposit -> reverts to pending_deposit
+    state = updatePaymentFlagAndSyncStatus(state, "is_deposit_paid", false);
+    assert.equal(state.status, "pending_deposit");
+
+    // 3. Tick deposit + balance (missing damage deposit) -> stays deposit_paid
+    state = updatePaymentFlagAndSyncStatus(state, "is_deposit_paid", true);
+    state = updatePaymentFlagAndSyncStatus(state, "is_balance_paid", true);
+    assert.equal(state.status, "deposit_paid");
+
+    // 4. Tick damage deposit -> all 3 paid -> fully_paid
+    state = updatePaymentFlagAndSyncStatus(state, "is_damage_deposit_paid", true);
+    assert.equal(state.status, "fully_paid");
+
+    // 5. Tick damage refunded -> completed
+    state = updatePaymentFlagAndSyncStatus(state, "is_damage_deposit_refunded", true);
+    assert.equal(state.status, "completed");
+
+    // 6. Untick damage refunded -> reverts to fully_paid
+    state = updatePaymentFlagAndSyncStatus(state, "is_damage_deposit_refunded", false);
+    assert.equal(state.status, "fully_paid");
+
+    // 7. Tick refunded again, then untick damage_deposit_paid -> clears refunded & reverts to deposit_paid
+    state = updatePaymentFlagAndSyncStatus(state, "is_damage_deposit_refunded", true);
+    state = updatePaymentFlagAndSyncStatus(state, "is_damage_deposit_paid", false);
+    assert.equal(state.is_damage_deposit_refunded, false);
+    assert.equal(state.status, "deposit_paid");
+  });
+
+  it("syncs checkboxes when status dropdown is changed and recalculates if checkbox is toggled later", () => {
+    const empty = {
+      is_deposit_paid: false,
+      is_balance_paid: false,
+      is_damage_deposit_paid: false,
+      is_damage_deposit_refunded: false,
+    };
+
+    const full = syncPaymentFlagsWithStatus("fully_paid", empty);
+    assert.deepEqual(full, {
+      status: "fully_paid",
+      is_deposit_paid: true,
+      is_balance_paid: true,
+      is_damage_deposit_paid: true,
+      is_damage_deposit_refunded: false,
+    });
+
+    const backToPending = syncPaymentFlagsWithStatus("pending_deposit", full);
+    assert.deepEqual(backToPending, {
+      status: "pending_deposit",
+      is_deposit_paid: false,
+      is_balance_paid: false,
+      is_damage_deposit_paid: false,
+      is_damage_deposit_refunded: false,
+    });
+
+    // Cancelled preserves checkboxes, and toggling a checkbox afterwards recalculates status
+    const cancelled = syncPaymentFlagsWithStatus("cancelled", {
+      ...empty,
+      is_deposit_paid: true,
+    });
+    assert.equal(cancelled.is_deposit_paid, true);
+    assert.equal(cancelled.status, "cancelled");
+
+    const afterUncheck = updatePaymentFlagAndSyncStatus(
+      cancelled,
+      "is_deposit_paid",
+      false,
+    );
+    assert.equal(afterUncheck.status, "pending_deposit");
   });
 });

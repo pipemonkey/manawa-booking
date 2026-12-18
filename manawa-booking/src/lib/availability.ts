@@ -1,5 +1,6 @@
 import { addDays, diffNights, getTodayBangkokIso, rangesOverlap } from "./dates";
 import { calculateBookingPrice } from "./pricing";
+import { isDateBlockingStatus } from "./status-meta";
 import type {
   BookingDateSlot,
   NearbyDateSuggestion,
@@ -14,7 +15,20 @@ export function findOverlappingBookings(
   excludeBookingId?: string,
 ): BookingDateSlot[] {
   return bookings.filter((b) => {
-    if (b.status === "cancelled") return false;
+    if (!isDateBlockingStatus(b.status)) return false;
+    if (excludeBookingId && b.id === excludeBookingId) return false;
+    return rangesOverlap(checkIn, checkOut, b.check_in, b.check_out);
+  });
+}
+
+export function findOverlappingPendingBookings(
+  checkIn: string,
+  checkOut: string,
+  bookings: readonly BookingDateSlot[],
+  excludeBookingId?: string,
+): BookingDateSlot[] {
+  return bookings.filter((b) => {
+    if (b.status !== "pending_deposit") return false;
     if (excludeBookingId && b.id === excludeBookingId) return false;
     return rangesOverlap(checkIn, checkOut, b.check_in, b.check_out);
   });

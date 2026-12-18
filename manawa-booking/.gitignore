@@ -48,5 +48,7 @@ next-env.d.ts
 .wrangler
 .dev.vars*
 
+# vscode
+.vscode
 
 !.dev.vars.example

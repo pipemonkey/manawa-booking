@@ -21,6 +21,7 @@ type AuthStatus = "loading" | "ready" | "unauthorized" | "error";
 interface LiffAuthContextValue {
   status: AuthStatus;
   admin: AdminSession | null;
+  bankAccountInfo: string;
   idToken: string | null;
   unauthorizedLineUserId: string | null;
   errorMessage: string | null;
@@ -33,6 +34,7 @@ const LiffAuthContext = createContext<LiffAuthContextValue | null>(null);
 export function LiffAuthProvider({ children }: { children: React.ReactNode }) {
   const [status, setStatus] = useState<AuthStatus>("loading");
   const [admin, setAdmin] = useState<AdminSession | null>(null);
+  const [bankAccountInfo, setBankAccountInfo] = useState<string>("");
   const [idToken, setIdToken] = useState<string | null>(null);
   const [unauthorizedLineUserId, setUnauthorizedLineUserId] = useState<
     string | null
@@ -48,12 +50,14 @@ export function LiffAuthProvider({ children }: { children: React.ReactNode }) {
     const res = await fetch("/api/auth/me", { headers });
     const data = (await res.json()) as {
       admin?: AdminSession;
+      bankAccountInfo?: string;
       error?: string;
       lineUserId?: string;
     };
 
     if (res.ok && data.admin) {
       setAdmin(data.admin);
+      setBankAccountInfo(data.bankAccountInfo ?? "");
       setStatus("ready");
       setErrorMessage(null);
       setUnauthorizedLineUserId(null);
@@ -152,6 +156,7 @@ export function LiffAuthProvider({ children }: { children: React.ReactNode }) {
     () => ({
       status,
       admin,
+      bankAccountInfo,
       idToken,
       unauthorizedLineUserId,
       errorMessage,
@@ -161,6 +166,7 @@ export function LiffAuthProvider({ children }: { children: React.ReactNode }) {
     [
       status,
       admin,
+      bankAccountInfo,
       idToken,
       unauthorizedLineUserId,
       errorMessage,

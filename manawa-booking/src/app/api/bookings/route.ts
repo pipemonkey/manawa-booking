@@ -7,7 +7,7 @@ import {
 import { verifyAdminRequest } from "@/lib/auth";
 import { validateCreateBookingPayload } from "@/lib/booking-validation";
 import { isValidIsoDate } from "@/lib/dates";
-import { calculateBookingPrice } from "@/lib/pricing";
+import { calculateBookingPrice, computePaymentSplit } from "@/lib/pricing";
 import { getSupabaseAdmin } from "@/lib/supabase-server";
 import type { SpecialDate } from "@/lib/types";
 
@@ -68,8 +68,10 @@ export async function POST(request: Request) {
     const payload = validated.data;
     const supabase = getSupabaseAdmin();
 
+    let subtotalPrice = payload.subtotal_price;
     let totalPrice = payload.total_price;
-    if (totalPrice === null) {
+
+    if (totalPrice === null || subtotalPrice === null) {
       const { data: specialData, error: specialErr } = await supabase
         .from("special_dates")
         .select("date, day_type, label")
@@ -80,30 +82,62 @@ export async function POST(request: Request) {
         return handleSupabaseError(specialErr, "ไม่สามารถดึงข้อมูลวันหยุดได้");
       }
 
-      totalPrice = calculateBookingPrice(
+      const calc = calculateBookingPrice(
         {
           checkIn: payload.check_in,
           checkOut: payload.check_out,
           adultsCount: payload.adults_count,
           kids6To17Count: payload.kids_6_17_count,
           kidsUnder6Count: payload.kids_under_6_count,
+          manualDiscount: payload.manual_discount,
         },
         (specialData ?? []) as SpecialDate[],
-      ).totalPrice;
+      );
+
+      if (subtotalPrice === null && totalPrice === null) {
+        subtotalPrice = calc.subtotalBeforeManualDiscount;
+        totalPrice = calc.totalPrice;
+      } else if (totalPrice !== null && subtotalPrice === null) {
+        subtotalPrice = totalPrice + payload.manual_discount;
+      } else if (subtotalPrice !== null && totalPrice === null) {
+        totalPrice = Math.max(0, subtotalPrice - payload.manual_discount);
+      }
     }
+
+    const finalTotal = totalPrice ?? 0;
+    const split = computePaymentSplit(finalTotal);
+    const derivedDepositAmount =
+      payload.deposit_amount > 0
+        ? payload.deposit_amount
+        : payload.is_balance_paid
+          ? finalTotal
+          : payload.is_deposit_paid
+            ? split.deposit50Amount
+            : 0;
 
     const { data, error } = await supabase
       .from("bookings")
       .insert({
         guest_name: payload.guest_name,
         guest_phone: payload.guest_phone,
+        primary_channel: payload.primary_channel,
+        referral_source: payload.referral_source,
         check_in: payload.check_in,
         check_out: payload.check_out,
         adults_count: payload.adults_count,
         kids_6_17_count: payload.kids_6_17_count,
         kids_under_6_count: payload.kids_under_6_count,
-        total_price: totalPrice,
-        deposit_amount: payload.deposit_amount,
+        subtotal_price: subtotalPrice ?? finalTotal,
+        manual_discount: payload.manual_discount,
+        total_price: finalTotal,
+        deposit_amount: derivedDepositAmount,
+        is_deposit_paid: payload.is_deposit_paid,
+        deposit_slip_note: payload.deposit_slip_note,
+        is_balance_paid: payload.is_balance_paid,
+        balance_slip_note: payload.balance_slip_note,
+        is_damage_deposit_paid: payload.is_damage_deposit_paid,
+        is_damage_deposit_refunded: payload.is_damage_deposit_refunded,
+        damage_refund_note: payload.damage_refund_note,
         status: payload.status,
         special_requests: payload.special_requests,
         remarks: payload.remarks,

@@ -37,7 +37,7 @@ export function handleSupabaseError(
     return NextResponse.json(
       {
         error:
-          "ช่วงวันที่เลือกซ้อนทับกับการจองที่มีอยู่แล้ว (Double booking blocked)",
+          "ช่วงวันที่เลือกซ้อนทับกับการจองที่โอนมัดจำแล้ว (Double booking blocked)",
         code: "DOUBLE_BOOKING",
       },
       { status: 409 },
